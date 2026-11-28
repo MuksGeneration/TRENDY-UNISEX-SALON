@@ -235,9 +235,13 @@ export function recomputeEmployeeDailyCommission(
   }
 
   const grossDailyEarnings = serviceLines.reduce((sum, l) => sum + l.grossEarnings, 0);
-  const lunchAmount = employee.lunchEligible
-    ? Math.min(policy.lunchDeductionAmount, grossDailyEarnings)
-    : 0;
+  const isLunchWaived =
+    Array.isArray(db.lunchWaivers) &&
+    db.lunchWaivers.some((w) => w.employeeId === employeeId && w.date === date);
+  const lunchAmount =
+    employee.lunchEligible && !isLunchWaived
+      ? Math.min(policy.lunchDeductionAmount, grossDailyEarnings)
+      : 0;
 
   if (lunchAmount > 0) {
     const lunchRecord: LunchDeductionRecord = {

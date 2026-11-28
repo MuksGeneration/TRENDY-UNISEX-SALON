@@ -253,6 +253,7 @@ export function createInitialDatabase(): SalonDatabase {
       },
     ],
     lunchDeductions: [],
+    lunchWaivers: [],
     commissionLedger: [],
     commissionPayments: [],
     commissionAdjustments: [],
@@ -489,6 +490,10 @@ function normalizeLoadedDb(db: SalonDatabase): boolean {
   }
   if (!Array.isArray(db.sessionHistory)) {
     db.sessionHistory = [];
+    modified = true;
+  }
+  if (!Array.isArray(db.lunchWaivers)) {
+    db.lunchWaivers = [];
     modified = true;
   }
   const hadLegacyReceptionistUsers = db.users.some(

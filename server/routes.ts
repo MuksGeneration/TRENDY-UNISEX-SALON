@@ -80,6 +80,7 @@ import type {
   EmployeeStatus,
   ExpenseRecord,
   GiftCard,
+  LunchWaiverRecord,
   PaymentMethod,
   POSTransaction,
   SalonDatabase,
@@ -3645,14 +3646,25 @@ export function createApiRouter() {
             }))
             .sort((a, b) => b.date.localeCompare(a.date))
         : [];
+      const allWaivers = Array.isArray(db.lunchWaivers) ? db.lunchWaivers : [];
       res.json({
         policies: db.commissionPolicies,
         ledger: empId ? db.commissionLedger.filter((c) => c.employeeId === empId).reverse() : [],
         lunchDeductions: empId ? db.lunchDeductions.filter((l) => l.employeeId === empId).reverse() : [],
+        lunchWaivers: empId ? allWaivers.filter((w) => w.employeeId === empId).reverse() : [],
         payments: empId ? db.commissionPayments.filter((p) => p.employeeId === empId).reverse() : [],
         adjustments: empId ? db.commissionAdjustments.filter((a) => a.employeeId === empId).reverse() : [],
         summaries: emp
-          ? [{ employeeId: emp.id, employeeName: emp.fullName, ...getEmployeeCommissionSummary(db, emp.id) }]
+          ? [
+              {
+                employeeId: emp.id,
+                employeeName: emp.fullName,
+                roleTitle: emp.roleTitle,
+                lunchEligible: emp.lunchEligible,
+                active: emp.active,
+                ...getEmployeeCommissionSummary(db, emp.id),
+              },
+            ]
           : [],
         dailyBalances,
       });
@@ -3663,6 +3675,8 @@ export function createApiRouter() {
       employeeId: emp.id,
       employeeName: emp.fullName,
       roleTitle: emp.roleTitle,
+      lunchEligible: emp.lunchEligible,
+      active: emp.active,
       ...getEmployeeCommissionSummary(db, emp.id),
     }));
 
@@ -3686,10 +3700,12 @@ export function createApiRouter() {
       )
       .sort((a, b) => b.date.localeCompare(a.date) || a.employeeName.localeCompare(b.employeeName));
 
+    const allWaivers = Array.isArray(db.lunchWaivers) ? db.lunchWaivers : [];
     res.json({
       policies: db.commissionPolicies,
       ledger: [...db.commissionLedger].reverse(),
       lunchDeductions: [...db.lunchDeductions].reverse(),
+      lunchWaivers: [...allWaivers].reverse(),
       payments: [...db.commissionPayments].reverse(),
       adjustments: [...db.commissionAdjustments].reverse(),
       summaries,
@@ -3867,6 +3883,185 @@ export function createApiRouter() {
       );
       writeDb(db);
       res.status(201).json({ adjustment: adj });
+    }
+  );
+
+  router.post(
+    '/commissions/lunch-waivers',
+    requireAuth,
+    requireRole(['owner', 'manager']),
+    (req: AuthenticatedRequest, res) => {
+      const db = readDb();
+      const body = req.body as {
+        employeeId?: string;
+        date?: string;
+        reason?: string;
+      };
+      const employeeId = typeof body.employeeId === 'string' ? body.employeeId.trim() : '';
+      const rawDate = typeof body.date === 'string' ? body.date.trim().slice(0, 10) : '';
+      const targetDate = rawDate || todayIsoDate();
+
+      if (!employeeId) {
+        res.status(400).json({ error: 'Employee is required.' });
+        return;
+      }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        res.status(400).json({ error: 'Valid date (YYYY-MM-DD) is required.' });
+        return;
+      }
+
+      const emp = db.employees.find((e) => e.id === employeeId);
+      if (!emp) {
+        res.status(404).json({ error: 'Employee not found.' });
+        return;
+      }
+
+      if (!Array.isArray(db.lunchWaivers)) {
+        db.lunchWaivers = [];
+      }
+
+      const existing = db.lunchWaivers.find(
+        (w) => w.employeeId === employeeId && w.date === targetDate
+      );
+      if (existing) {
+        res.status(400).json({
+          error: `${emp.fullName} is already marked as "Did Not Eat Lunch" for ${targetDate}.`,
+        });
+        return;
+      }
+
+      const hasHistoricalOnlyForDay =
+        db.commissionLedger.some(
+          (c) => c.employeeId === employeeId && c.date === targetDate && c.isHistorical
+        ) &&
+        !db.posTransactions.some(
+          (tx) =>
+            tx.date === targetDate &&
+            !tx.isHistorical &&
+            tx.status !== 'Reversed' &&
+            tx.status !== 'Refunded' &&
+            tx.items.some((item) => item.employeeId === employeeId)
+        );
+      if (hasHistoricalOnlyForDay) {
+        res.status(400).json({
+          error: 'Imported historical records are locked and cannot have daily lunch modified.',
+        });
+        return;
+      }
+
+      const policy = getPolicyForDate(db.commissionPolicies, targetDate);
+      const existingLunchAmount = db.lunchDeductions
+        .filter((l) => l.employeeId === employeeId && l.date === targetDate && !l.isHistorical)
+        .reduce((s, l) => s + l.amount, 0);
+      const restoredAmount =
+        existingLunchAmount > 0 ? existingLunchAmount : policy.lunchDeductionAmount;
+
+      const waiver: LunchWaiverRecord = {
+        id: makeId('LWAV'),
+        employeeId: emp.id,
+        employeeName: emp.fullName,
+        date: targetDate,
+        restoredAmount,
+        reason: body.reason?.trim() || 'Employee did not eat lunch',
+        recordedById: req.sessionUser!.userId,
+        recordedByName: req.sessionUser!.name,
+        createdAt: new Date().toISOString(),
+      };
+
+      db.lunchWaivers.push(waiver);
+      recomputeEmployeeDailyCommission(db, emp.id, targetDate);
+
+      const dayBalance = getEmployeeDailyCommissionBreakdown(db, emp.id).find(
+        (d) => d.date === targetDate
+      );
+
+      appendAuditLog(
+        db,
+        req.sessionUser!,
+        'LUNCH_WAIVED_ADDED_BACK',
+        'LunchWaiver',
+        waiver.id,
+        `Marked ${emp.fullName} as did not eat lunch on ${targetDate}: added back UGX ${restoredAmount.toLocaleString()} to daily sales base (${waiver.reason}).`
+      );
+      writeDb(db);
+      res.status(201).json({
+        waiver,
+        dayBalance,
+        summary: getEmployeeCommissionSummary(db, emp.id),
+      });
+    }
+  );
+
+  router.delete(
+    '/commissions/lunch-waivers',
+    requireAuth,
+    requireRole(['owner', 'manager']),
+    (req: AuthenticatedRequest, res) => {
+      const db = readDb();
+      const body = (req.body || {}) as { employeeId?: string; date?: string };
+      const employeeId =
+        (typeof req.query.employeeId === 'string' ? req.query.employeeId : body.employeeId || '').trim();
+      const targetDate = (
+        typeof req.query.date === 'string' ? req.query.date : body.date || ''
+      )
+        .trim()
+        .slice(0, 10);
+
+      if (!employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        res.status(400).json({ error: 'Employee ID and valid date (YYYY-MM-DD) are required.' });
+        return;
+      }
+
+      if (!Array.isArray(db.lunchWaivers)) {
+        db.lunchWaivers = [];
+      }
+
+      const idx = db.lunchWaivers.findIndex(
+        (w) => w.employeeId === employeeId && w.date === targetDate
+      );
+      if (idx === -1) {
+        res.status(404).json({ error: 'No lunch waiver found for that employee and date.' });
+        return;
+      }
+
+      const emp = db.employees.find((e) => e.id === employeeId);
+      const removed = db.lunchWaivers[idx];
+
+      // Snapshot state so we can roll back safely if already-paid commission exceeds the reduced commission
+      const prevWaivers = [...db.lunchWaivers];
+      const prevLedger = db.commissionLedger.map((c) => ({ ...c }));
+      const prevLunch = db.lunchDeductions.map((l) => ({ ...l }));
+
+      db.lunchWaivers.splice(idx, 1);
+      recomputeEmployeeDailyCommission(db, employeeId, targetDate);
+
+      const dayBalance = getEmployeeDailyCommissionBreakdown(db, employeeId).find(
+        (d) => d.date === targetDate
+      );
+      if (dayBalance && dayBalance.paidForDate > dayBalance.totalCommissionEarned) {
+        db.lunchWaivers = prevWaivers;
+        db.commissionLedger = prevLedger;
+        db.lunchDeductions = prevLunch;
+        res.status(400).json({
+          error: `Cannot re-apply lunch deduction for ${removed.employeeName} on ${targetDate} because UGX ${dayBalance.paidForDate.toLocaleString()} has already been paid out (exceeds reduced commission of UGX ${dayBalance.totalCommissionEarned.toLocaleString()}).`,
+        });
+        return;
+      }
+
+      appendAuditLog(
+        db,
+        req.sessionUser!,
+        'LUNCH_WAIVER_REMOVED',
+        'LunchWaiver',
+        removed.id,
+        `Re-applied daily lunch deduction for ${emp?.fullName || removed.employeeName} on ${targetDate}.`
+      );
+      writeDb(db);
+      res.json({
+        removed,
+        dayBalance,
+        summary: getEmployeeCommissionSummary(db, employeeId),
+      });
     }
   );
 

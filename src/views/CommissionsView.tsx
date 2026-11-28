@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Wallet, CheckCircle2, FileDown, Calendar } from 'lucide-react';
+import { Wallet, CheckCircle2, FileDown, Calendar, UtensilsCrossed, RotateCcw } from 'lucide-react';
 import { apiFetch, exportReportToPdf, formatUGX } from '../lib/api';
 import { getSalonTodayIso, msUntilNextSalonMidnight } from '../lib/date';
 import type {
@@ -8,6 +8,7 @@ import type {
   CommissionPolicy,
   EmployeeSummary,
   LunchDeductionRecord,
+  LunchWaiverRecord,
   PaymentMethod,
   SessionUser,
 } from '../types';
@@ -21,6 +22,8 @@ interface SummaryRow extends EmployeeSummary {
   employeeId: string;
   employeeName: string;
   roleTitle?: string;
+  lunchEligible?: boolean;
+  active?: boolean;
 }
 
 interface DailyBalanceRow {
@@ -44,11 +47,18 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
   const [policies, setPolicies] = useState<CommissionPolicy[]>([]);
   const [ledger, setLedger] = useState<CommissionLedgerEntry[]>([]);
   const [lunchDeductions, setLunchDeductions] = useState<LunchDeductionRecord[]>([]);
+  const [lunchWaivers, setLunchWaivers] = useState<LunchWaiverRecord[]>([]);
   const [payments, setPayments] = useState<CommissionPaymentRecord[]>([]);
   const [summaries, setSummaries] = useState<SummaryRow[]>([]);
   const [dailyBalances, setDailyBalances] = useState<DailyBalanceRow[]>([]);
   const [error, setError] = useState('');
   const [msg, setMsg] = useState('');
+  const [lunchBusyKey, setLunchBusyKey] = useState<string | null>(null);
+
+  // Quick "Did not eat lunch" form state in Lunch view
+  const [noLunchEmpId, setNoLunchEmpId] = useState('');
+  const [noLunchDate, setNoLunchDate] = useState(() => getSalonTodayIso());
+  const [noLunchReason, setNoLunchReason] = useState('');
 
   // Date-scoped filtering & payout mode
   const [ledgerDateFilter, setLedgerDateFilter] = useState('');
@@ -84,6 +94,7 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
         policies: CommissionPolicy[];
         ledger: CommissionLedgerEntry[];
         lunchDeductions: LunchDeductionRecord[];
+        lunchWaivers?: LunchWaiverRecord[];
         payments: CommissionPaymentRecord[];
         summaries: SummaryRow[];
         dailyBalances?: DailyBalanceRow[];
@@ -91,11 +102,18 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
       setPolicies(res.policies);
       setLedger(res.ledger);
       setLunchDeductions(res.lunchDeductions);
+      setLunchWaivers(res.lunchWaivers || []);
       setPayments(res.payments);
       setSummaries(res.summaries);
       setDailyBalances(res.dailyBalances || []);
       if (res.summaries.length > 0 && !adjEmpId) {
         setAdjEmpId(res.summaries[0].employeeId);
+      }
+      if (res.summaries.length > 0 && !noLunchEmpId) {
+        const firstLunchEmp =
+          res.summaries.find((s) => s.active !== false && s.lunchEligible !== false) ||
+          res.summaries[0];
+        setNoLunchEmpId(firstLunchEmp.employeeId);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load commission records.');
@@ -113,6 +131,7 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
         setToday(nextToday);
         setSelectedPayoutDate((prev) => (prev === today ? nextToday : prev));
         setPayDate((prev) => (prev === today ? nextToday : prev));
+        setNoLunchDate((prev) => (prev === today ? nextToday : prev));
       }
     }, msUntilNextSalonMidnight());
     return () => window.clearTimeout(timer);
@@ -192,6 +211,72 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
       setError(err instanceof Error ? err.message : 'Adjustment failed.');
     }
   };
+
+  const handleWaiveLunch = async (
+    employeeId: string,
+    employeeName: string,
+    date: string,
+    reason?: string
+  ) => {
+    const key = `${date}|${employeeId}`;
+    setLunchBusyKey(key);
+    setError('');
+    setMsg('');
+    try {
+      const res = await apiFetch<{
+        waiver: LunchWaiverRecord;
+        dayBalance?: { totalCommissionEarned: number };
+      }>('/api/commissions/lunch-waivers', {
+        method: 'POST',
+        body: JSON.stringify({
+          employeeId,
+          date,
+          reason: reason?.trim() || 'Employee did not eat lunch',
+        }),
+      });
+      const updatedComm = res.dayBalance?.totalCommissionEarned;
+      setMsg(
+        `Added back ${formatUGX(res.waiver.restoredAmount)} lunch money for ${employeeName} on ${date}${
+          typeof updatedComm === 'number' ? ` (Updated daily commission: ${formatUGX(updatedComm)})` : ''
+        }.`
+      );
+      setNoLunchReason('');
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add back lunch money.');
+    } finally {
+      setLunchBusyKey(null);
+    }
+  };
+
+  const handleRestoreLunchDeduction = async (
+    employeeId: string,
+    employeeName: string,
+    date: string
+  ) => {
+    const key = `${date}|${employeeId}`;
+    setLunchBusyKey(key);
+    setError('');
+    setMsg('');
+    try {
+      await apiFetch(
+        `/api/commissions/lunch-waivers?employeeId=${encodeURIComponent(employeeId)}&date=${encodeURIComponent(date)}`,
+        { method: 'DELETE' }
+      );
+      setMsg(`Re-applied daily lunch deduction for ${employeeName} on ${date}.`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to re-apply lunch deduction.');
+    } finally {
+      setLunchBusyKey(null);
+    }
+  };
+
+  const waiverLookup = new Map<string, LunchWaiverRecord>();
+  for (const w of lunchWaivers) {
+    waiverLookup.set(`${w.date}|${w.employeeId}`, w);
+  }
+  const canManageLunch = ['owner', 'manager'].includes(user.role);
 
   const filteredLedger = ledgerDateFilter
     ? ledger.filter((row) => row.date === ledgerDateFilter)
@@ -413,7 +498,33 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
                               {formatUGX(dailyGross)}
                             </td>
                             <td className="py-2.5 px-2.5 text-right font-mono text-[11px] text-[#1D1717]/65">
-                              {dailyLunch > 0 ? `-${formatUGX(dailyLunch)} lunch` : 'No lunch'}
+                              {dailyLunch > 0 ? (
+                                <div className="flex flex-col items-end gap-1">
+                                  <span>-{formatUGX(dailyLunch)} lunch</span>
+                                  {canManageLunch && (
+                                    <button
+                                      type="button"
+                                      disabled={lunchBusyKey === group.key}
+                                      onClick={() =>
+                                        void handleWaiveLunch(
+                                          group.employeeId,
+                                          group.employeeName,
+                                          group.date
+                                        )
+                                      }
+                                      className="font-sans text-[10px] font-semibold text-[#E83B84] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                    >
+                                      Didn&rsquo;t eat? +Add lunch
+                                    </button>
+                                  )}
+                                </div>
+                              ) : waiverLookup.has(group.key) ? (
+                                <span className="font-sans font-semibold text-emerald-700">
+                                  No lunch (+Added back)
+                                </span>
+                              ) : (
+                                'No lunch'
+                              )}
                             </td>
                             <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-bold text-[#E83B84]">
                               {formatUGX(dailyComm)}
@@ -585,7 +696,47 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
                             {formatUGX(row.grossEarnings)}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums">
-                            {formatUGX(row.totalLunchDeducted)}
+                            {row.totalLunchDeducted > 0 ? (
+                              <div className="flex flex-col items-end gap-0.5">
+                                <span>{formatUGX(row.totalLunchDeducted)}</span>
+                                {canManageLunch && (
+                                  <button
+                                    type="button"
+                                    disabled={lunchBusyKey === `${row.date}|${row.employeeId}`}
+                                    onClick={() =>
+                                      void handleWaiveLunch(row.employeeId, row.employeeName, row.date)
+                                    }
+                                    className="font-sans text-[10px] font-semibold text-[#E83B84] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Didn&rsquo;t eat? +Add lunch
+                                  </button>
+                                )}
+                              </div>
+                            ) : waiverLookup.has(`${row.date}|${row.employeeId}`) ? (
+                              <div className="flex flex-col items-end gap-0.5">
+                                <span className="font-sans text-[11px] font-semibold text-emerald-700">
+                                  No lunch (+Restored)
+                                </span>
+                                {canManageLunch && (
+                                  <button
+                                    type="button"
+                                    disabled={lunchBusyKey === `${row.date}|${row.employeeId}`}
+                                    onClick={() =>
+                                      void handleRestoreLunchDeduction(
+                                        row.employeeId,
+                                        row.employeeName,
+                                        row.date
+                                      )
+                                    }
+                                    className="font-sans text-[10px] text-[#1D1717]/55 hover:underline disabled:opacity-50 cursor-pointer"
+                                  >
+                                    Undo
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              formatUGX(0)
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold">
                             {formatUGX(row.totalCommissionEarned)}
@@ -651,7 +802,29 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
                             {formatUGX(row.grossEarnings)}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums">
-                            {formatUGX(row.totalLunchDeducted)}
+                            {row.totalLunchDeducted > 0 ? (
+                              <div className="flex flex-col items-end gap-0.5">
+                                <span>{formatUGX(row.totalLunchDeducted)}</span>
+                                {canManageLunch && (
+                                  <button
+                                    type="button"
+                                    disabled={lunchBusyKey === `${row.date}|${row.employeeId}`}
+                                    onClick={() =>
+                                      void handleWaiveLunch(row.employeeId, row.employeeName, row.date)
+                                    }
+                                    className="font-sans text-[10px] font-semibold text-[#E83B84] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                  >
+                                    Didn&rsquo;t eat? +Add lunch
+                                  </button>
+                                )}
+                              </div>
+                            ) : waiverLookup.has(`${row.date}|${row.employeeId}`) ? (
+                              <span className="font-sans text-[11px] font-semibold text-emerald-700">
+                                No lunch (+Restored)
+                              </span>
+                            ) : (
+                              formatUGX(0)
+                            )}
                           </td>
                           <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold">
                             {formatUGX(row.totalCommissionEarned)}
@@ -780,43 +953,217 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({ mode, user }) 
 
       {/* LUNCH DEDUCTIONS */}
       {mode === 'lunch' && (
-        <div className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-4">
-          <div>
-            <h3 className="text-base font-bold">Daily Lunch Deduction Ledger (Once Per Working Day)</h3>
-            <p className="text-xs text-[#1D1717]/60 mt-0.5">
-              UGX 2,500 is deducted once per eligible employee on total daily sales BEFORE commission calculation, never deducted per sale.
-            </p>
-          </div>
-          {lunchDeductions.length === 0 ? (
-            <p className="text-xs text-[#1D1717]/60 py-8 text-center">No lunch deductions recorded yet.</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
-                    <th className="py-3 px-3">Date</th>
-                    <th className="py-3 px-3">Employee</th>
-                    <th className="py-3 px-3 text-right">Total Daily Sales</th>
-                    <th className="py-3 px-3 text-right">Lunch Deducted (Once/Day)</th>
-                    <th className="py-3 px-3 text-right">Net Daily Sales Base</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1D1717]/10">
-                  {lunchDeductions.map((l) => (
-                    <tr key={l.id}>
-                      <td className="py-2.5 px-3 font-mono">{l.date}</td>
-                      <td className="py-2.5 px-3 font-semibold">{l.employeeName}</td>
-                      <td className="py-2.5 px-3 text-right font-mono">{formatUGX(l.grossDailyEarnings)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono font-bold text-[#E83B84]">
-                        -{formatUGX(l.amount)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right font-mono font-semibold">
-                        {formatUGX(Math.max(0, l.grossDailyEarnings - l.amount))}
-                      </td>
+        <div className="space-y-6">
+          {canManageLunch && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const emp = summaries.find((s) => s.employeeId === noLunchEmpId);
+                if (!emp) return;
+                void handleWaiveLunch(emp.employeeId, emp.employeeName, noLunchDate, noLunchReason);
+              }}
+              className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-base font-bold flex items-center gap-2 text-[#1D1717]">
+                    <UtensilsCrossed className="w-4 h-4 text-[#E83B84]" />
+                    <span>Did Not Eat Lunch? Add Back Lunch Money</span>
+                  </h3>
+                  <p className="text-xs text-[#1D1717]/60 mt-0.5">
+                    If an employee did not eat salon lunch on a day, click to add their{' '}
+                    <span className="font-mono font-semibold">
+                      {formatUGX(activePolicy?.lunchDeductionAmount ?? 2500)}
+                    </span>{' '}
+                    lunch money back to their daily sales base and recalculate commission.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs items-end">
+                <div className="sm:col-span-3">
+                  <label className="block font-semibold text-[#1D1717]/75 mb-1">Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={noLunchDate}
+                    onChange={(e) => setNoLunchDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[#1D1717]/15 font-mono bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="block font-semibold text-[#1D1717]/75 mb-1">Employee *</label>
+                  <select
+                    required
+                    value={noLunchEmpId}
+                    onChange={(e) => setNoLunchEmpId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[#1D1717]/15 bg-white"
+                  >
+                    <option value="">Select Employee *</option>
+                    {summaries
+                      .filter((s) => s.active !== false)
+                      .map((s) => {
+                        const alreadyWaived = waiverLookup.has(`${noLunchDate}|${s.employeeId}`);
+                        return (
+                          <option key={s.employeeId} value={s.employeeId}>
+                            {s.employeeName}
+                            {alreadyWaived ? ' (Already Added Back)' : ''}
+                          </option>
+                        );
+                      })}
+                  </select>
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block font-semibold text-[#1D1717]/75 mb-1">Note (Optional)</label>
+                  <input
+                    value={noLunchReason}
+                    onChange={(e) => setNoLunchReason(e.target.value)}
+                    placeholder="e.g., Brought own lunch / skipped"
+                    className="w-full px-3 py-2 rounded-xl border border-[#1D1717]/15 bg-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="submit"
+                    disabled={
+                      !noLunchEmpId ||
+                      !noLunchDate ||
+                      lunchBusyKey === `${noLunchDate}|${noLunchEmpId}` ||
+                      waiverLookup.has(`${noLunchDate}|${noLunchEmpId}`)
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#E83B84] hover:bg-[#d12d73] text-white font-semibold disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                  >
+                    {waiverLookup.has(`${noLunchDate}|${noLunchEmpId}`)
+                      ? 'Already Added'
+                      : 'Add Lunch Money'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          <div className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-4">
+            <div>
+              <h3 className="text-base font-bold">Daily Lunch Deduction Ledger (Once Per Working Day)</h3>
+              <p className="text-xs text-[#1D1717]/60 mt-0.5">
+                {formatUGX(activePolicy?.lunchDeductionAmount ?? 2500)} is deducted once per eligible employee on total daily sales BEFORE commission calculation, never deducted per sale.
+              </p>
+            </div>
+            {lunchDeductions.length === 0 ? (
+              <p className="text-xs text-[#1D1717]/60 py-8 text-center">No lunch deductions recorded yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
+                      <th className="py-3 px-3">Date</th>
+                      <th className="py-3 px-3">Employee</th>
+                      <th className="py-3 px-3 text-right">Total Daily Sales</th>
+                      <th className="py-3 px-3 text-right">Lunch Deducted (Once/Day)</th>
+                      <th className="py-3 px-3 text-right">Net Daily Sales Base</th>
+                      {canManageLunch && <th className="py-3 px-3 text-right">Didn&rsquo;t Eat Lunch?</th>}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#1D1717]/10">
+                    {lunchDeductions.map((l) => {
+                      const busy = lunchBusyKey === `${l.date}|${l.employeeId}`;
+                      return (
+                        <tr key={l.id} className="hover:bg-[#F8EEEB]/40">
+                          <td className="py-2.5 px-3 font-mono">{l.date}</td>
+                          <td className="py-2.5 px-3 font-semibold">{l.employeeName}</td>
+                          <td className="py-2.5 px-3 text-right font-mono">{formatUGX(l.grossDailyEarnings)}</td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-[#E83B84]">
+                            -{formatUGX(l.amount)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-semibold">
+                            {formatUGX(Math.max(0, l.grossDailyEarnings - l.amount))}
+                          </td>
+                          {canManageLunch && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              {!l.isHistorical ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void handleWaiveLunch(l.employeeId, l.employeeName, l.date)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E83B84]/40 text-[#E83B84] hover:bg-[#F3BFD3]/25 font-semibold disabled:opacity-50 cursor-pointer"
+                                >
+                                  <UtensilsCrossed className="w-3 h-3" />
+                                  <span>Add Back +{formatUGX(l.amount)}</span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-[#1D1717]/40">Historical</span>
+                              )}
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {lunchWaivers.length > 0 && (
+            <div className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-4">
+              <div>
+                <h3 className="text-base font-bold text-emerald-800">
+                  No Lunch Eaten &mdash; Lunch Money Added Back
+                </h3>
+                <p className="text-xs text-[#1D1717]/60 mt-0.5">
+                  Days where an employee did not eat lunch, so their daily lunch deduction was restored to daily sales &amp; commission.
+                </p>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
+                      <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Employee</th>
+                      <th className="py-2.5 px-3">Reason</th>
+                      <th className="py-2.5 px-3">Recorded By</th>
+                      <th className="py-2.5 px-3 text-right">Lunch Money Added Back</th>
+                      {canManageLunch && <th className="py-2.5 px-3 text-right">Action</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1D1717]/10">
+                    {lunchWaivers.map((w) => {
+                      const busy = lunchBusyKey === `${w.date}|${w.employeeId}`;
+                      return (
+                        <tr key={w.id} className="hover:bg-[#F8EEEB]/40">
+                          <td className="py-2.5 px-3 font-mono">{w.date}</td>
+                          <td className="py-2.5 px-3 font-semibold">{w.employeeName}</td>
+                          <td className="py-2.5 px-3 text-[#1D1717]/75">{w.reason || 'Did not eat lunch'}</td>
+                          <td className="py-2.5 px-3 text-[#1D1717]/70">{w.recordedByName}</td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700">
+                            +{formatUGX(w.restoredAmount)}
+                          </td>
+                          {canManageLunch && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleRestoreLunchDeduction(
+                                    w.employeeId,
+                                    w.employeeName,
+                                    w.date
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#1D1717]/15 text-[#1D1717]/75 hover:bg-[#F8EEEB] font-semibold disabled:opacity-50 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Re-apply Lunch</span>
+                              </button>
+                            </td>
+                          )}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>

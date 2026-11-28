@@ -342,6 +342,18 @@ export interface LunchDeductionRecord {
   isHistorical?: boolean;
 }
 
+export interface LunchWaiverRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  date: string;
+  restoredAmount: number;
+  reason?: string;
+  recordedById: string;
+  recordedByName: string;
+  createdAt: string;
+}
+
 export interface CommissionPaymentRecord {
   id: string;
   reference: string;

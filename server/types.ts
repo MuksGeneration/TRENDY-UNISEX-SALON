@@ -378,6 +378,18 @@ export interface LunchDeductionRecord {
   createdAt: string;
 }
 
+export interface LunchWaiverRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  date: string; // YYYY-MM-DD
+  restoredAmount: number;
+  reason?: string;
+  recordedById: string;
+  recordedByName: string;
+  createdAt: string;
+}
+
 export interface CommissionLedgerEntry {
   id: string;
   transactionId: string;
@@ -632,6 +644,7 @@ export interface SalonDatabase {
   giftCardTransactions: GiftCardTransaction[];
   commissionPolicies: CommissionPolicy[];
   lunchDeductions: LunchDeductionRecord[];
+  lunchWaivers?: LunchWaiverRecord[];
   commissionLedger: CommissionLedgerEntry[];
   commissionPayments: CommissionPayment[];
   commissionAdjustments: CommissionAdjustment[];
