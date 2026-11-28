@@ -1960,7 +1960,17 @@ const EmployeeServiceHistoryModal: React.FC<{
   onRetry: () => void;
   onOpenReceipt?: (tx: POSTransactionRecord) => void;
   onNavigate: (section: NavSection) => void;
-}> = ({ target, data, loading, error, onClose, onChangeDate, onRetry, onOpenReceipt, onNavigate }) => {
+}> = ({
+  target,
+  data,
+  loading,
+  error,
+  onClose,
+  onChangeDate,
+  onRetry,
+  onOpenReceipt,
+  onNavigate,
+}) => {
   const [itemFilter, setItemFilter] = useState<'all' | 'service' | 'product'>('all');
   const [searchTerm, setSearchTerm] = useState('');
 
