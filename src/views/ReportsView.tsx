@@ -23,6 +23,36 @@ interface MonthlyTrendPoint {
   retailRevenue: number;
 }
 
+interface TipReportEntry {
+  id: string;
+  transactionId: string;
+  transactionReference: string;
+  date: string;
+  employeeId: string;
+  employeeName: string;
+  amount: number;
+  customerName: string;
+  recordedByName: string;
+  distributionMode: string;
+}
+
+interface DiscountReportEntry {
+  transactionId: string;
+  reference: string;
+  date: string;
+  customerName: string;
+  subtotal: number;
+  discountType: 'fixed' | 'percentage';
+  discountValue: number;
+  discountTotal: number;
+  discountReason: string;
+  appliedByName: string;
+  authorizedByName: string;
+  approvalRequired: boolean;
+  netBillTotal: number;
+  status: string;
+}
+
 interface ReportsResponse {
   period: { startDate: string; endDate: string };
   monthlyTrend: MonthlyTrendPoint[];
@@ -33,6 +63,8 @@ interface ReportsResponse {
     outstandingCustomerBalances: number;
     serviceRevenue: number;
     retailRevenue: number;
+    totalDiscountsGiven?: number;
+    totalTipsCollected?: number;
     byPaymentMethod: Record<string, number>;
     byCashier: Record<string, { count: number; total: number }>;
   };
@@ -40,6 +72,8 @@ interface ReportsResponse {
     serviceRevenue: number;
     retailRevenue: number;
     totalRevenue: number;
+    totalDiscountsGiven?: number;
+    totalTipsCollected?: number;
     totalLunchDeducted: number;
     totalEmployeeCommissions: number;
     salonShareFromServices: number;
@@ -55,9 +89,27 @@ interface ReportsResponse {
     periodGross: number;
     periodLunch: number;
     periodCommission: number;
+    periodTips?: number;
     totalPaid: number;
     outstandingBalance: number;
   }>;
+  tipReport?: {
+    totalTips: number;
+    tipsCount: number;
+    byEmployee: Array<{
+      employeeId: string;
+      employeeName: string;
+      tipCount: number;
+      totalTips: number;
+      averageTip: number;
+    }>;
+    entries: TipReportEntry[];
+  };
+  discountReport?: {
+    totalDiscountAmount: number;
+    discountedTransactionsCount: number;
+    entries: DiscountReportEntry[];
+  };
   appointmentReport: {
     total: number;
     completed: number;
@@ -89,7 +141,7 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
   const [employees, setEmployees] = useState<EmployeeRecord[]>([]);
   const [report, setReport] = useState<ReportsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'pnl' | 'sales' | 'employees' | 'operations'>('pnl');
+  const [activeTab, setActiveTab] = useState<'pnl' | 'sales' | 'employees' | 'tips-discounts' | 'operations'>('pnl');
   const [error, setError] = useState('');
 
   const load = async () => {
@@ -128,10 +180,46 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
           Date: t.date,
           Customer: t.customerName,
           Cashier: t.cashierName,
+          SubtotalUGX: t.subtotal,
+          DiscountUGX: t.discountTotal,
+          DiscountReason: t.discountReason || '',
+          DiscountAuthorisedBy: t.discountAuthorizedByName || '',
+          TipUGX: t.tipAmount,
+          TipRecipients:
+            t.tips && t.tips.length > 0
+              ? t.tips.map((tp) => `${tp.employeeName}: UGX ${tp.amount}`).join('; ')
+              : t.tipEmployeeName || '',
           TotalUGX: t.totalAmount,
           PaidUGX: t.amountPaid,
           BalanceDueUGX: t.balanceDue,
           Status: t.status,
+        })),
+      },
+      {
+        name: 'Employee Tips',
+        rows: (report.tipReport?.entries || []).map((tp) => ({
+          Date: tp.date,
+          TransactionRef: tp.transactionReference,
+          Customer: tp.customerName,
+          RecipientEmployee: tp.employeeName,
+          TipAmountUGX: tp.amount,
+          RecordedBy: tp.recordedByName,
+        })),
+      },
+      {
+        name: 'Discounts Audit',
+        rows: (report.discountReport?.entries || []).map((d) => ({
+          Date: d.date,
+          TransactionRef: d.reference,
+          Customer: d.customerName,
+          SubtotalUGX: d.subtotal,
+          Type: d.discountType,
+          Value: d.discountValue,
+          DiscountUGX: d.discountTotal,
+          NetBillUGX: d.netBillTotal,
+          Reason: d.discountReason,
+          AppliedBy: d.appliedByName,
+          AuthorisedBy: d.authorizedByName,
         })),
       },
       {
@@ -166,15 +254,16 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
     if (!report) return;
     if (activeTab === 'employees') {
       exportReportToPdf(
-        'Employee Performance & Commission Report',
+        'Employee Performance, Tips & Commission Report',
         `Period: ${startDate} to ${endDate}`,
-        ['Employee', 'Services', 'Gross Sales', 'Lunch Deducted', 'Period Comm.', 'All-Time Paid', 'Outstanding'],
+        ['Employee', 'Services', 'Net Sales', 'Lunch Ded.', 'Period Comm.', 'Period Tips', 'All-Time Paid', 'Outstanding'],
         report.employeeReport.map((e) => [
           e.fullName,
           e.periodServices,
           formatUGX(e.periodGross),
           formatUGX(e.periodLunch),
           formatUGX(e.periodCommission),
+          formatUGX(e.periodTips ?? 0),
           formatUGX(e.totalPaid),
           formatUGX(e.outstandingBalance),
         ])
@@ -182,9 +271,42 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
       return;
     }
 
+    if (activeTab === 'tips-discounts') {
+      exportReportToPdf(
+        'Employee Tips & Discounts Audit Report',
+        `Period: ${startDate} to ${endDate}`,
+        ['Date', 'Transaction Ref', 'Employee / Customer', 'Type', 'Amount', 'Reason / Recorded By', 'Authorised By'],
+        [
+          ...(report.tipReport?.entries || []).map((t) => [
+            t.date,
+            t.transactionReference,
+            `${t.employeeName} (${t.customerName})`,
+            'Staff Tip',
+            formatUGX(t.amount),
+            `Recorded by ${t.recordedByName}`,
+            'Direct to Staff',
+          ]),
+          ...(report.discountReport?.entries || []).map((d) => [
+            d.date,
+            d.reference,
+            d.customerName,
+            d.discountType === 'percentage' ? `Discount (${d.discountValue}%)` : 'Discount (Fixed)',
+            `-${formatUGX(d.discountTotal)}`,
+            d.discountReason,
+            `${d.authorizedByName} (Applied: ${d.appliedByName})`,
+          ]),
+        ],
+        [
+          `Total Staff Tips: ${formatUGX(report.tipReport?.totalTips ?? 0)} (${report.tipReport?.tipsCount ?? 0} entries)`,
+          `Total Discounts Applied: ${formatUGX(report.discountReport?.totalDiscountAmount ?? 0)} (${report.discountReport?.discountedTransactionsCount ?? 0} transactions)`,
+        ]
+      );
+      return;
+    }
+
     const summaryLines = report.financialPnL
       ? [
-          `Total Billed Revenue: ${formatUGX(report.financialPnL.totalRevenue)} (Services: ${formatUGX(report.financialPnL.serviceRevenue)} | Retail: ${formatUGX(report.financialPnL.retailRevenue)})`,
+          `Total Revenue (Excl. Tips): ${formatUGX(report.financialPnL.totalRevenue)} (Services: ${formatUGX(report.financialPnL.serviceRevenue)} | Retail: ${formatUGX(report.financialPnL.retailRevenue)})`,
           `Employee Commissions: ${formatUGX(report.financialPnL.totalEmployeeCommissions)} | Lunch Deducted: ${formatUGX(report.financialPnL.totalLunchDeducted)} | Salon Share: ${formatUGX(report.financialPnL.salonShareFromServices)}`,
           `Approved Expenses: ${formatUGX(report.financialPnL.totalExpenses)} | Retail COGS: ${formatUGX(report.financialPnL.retailCostOfGoods)} | Actual Net Profit: ${formatUGX(report.financialPnL.actualNetProfit)}`,
         ]
@@ -193,12 +315,14 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
     exportReportToPdf(
       'Trendy Unisex Salon Financial & Sales Report',
       `Period: ${startDate} to ${endDate}`,
-      ['Reference', 'Date', 'Customer', 'Cashier', 'Total', 'Paid', 'Due', 'Status'],
+      ['Reference', 'Date', 'Customer', 'Cashier', 'Discount', 'Tip', 'Total', 'Paid', 'Due', 'Status'],
       report.transactions.map((t) => [
         t.reference,
         t.date,
         t.customerName,
         t.cashierName,
+        t.discountTotal > 0 ? `-${formatUGX(t.discountTotal)}` : '—',
+        t.tipAmount > 0 ? formatUGX(t.tipAmount) : '—',
         formatUGX(t.totalAmount),
         formatUGX(t.amountPaid),
         formatUGX(t.balanceDue),
@@ -263,7 +387,7 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
 
       {error && <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs">{error}</div>}
 
-      <div className="flex items-center gap-2 p-1 bg-white border border-[#1D1717]/10 rounded-xl w-fit no-print">
+      <div className="flex flex-wrap items-center gap-2 p-1 bg-white border border-[#1D1717]/10 rounded-xl w-fit no-print">
         {report?.financialPnL && (
           <button
             onClick={() => setActiveTab('pnl')}
@@ -289,6 +413,14 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
           }`}
         >
           Employee Performance
+        </button>
+        <button
+          onClick={() => setActiveTab('tips-discounts')}
+          className={`px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+            activeTab === 'tips-discounts' ? 'bg-[#E83B84] text-white' : 'text-[#1D1717]/70'
+          }`}
+        >
+          Tips &amp; Discounts Audit
         </button>
         <button
           onClick={() => setActiveTab('operations')}
@@ -370,6 +502,8 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
                   <th className="py-2.5 px-3">Date</th>
                   <th className="py-2.5 px-3">Customer</th>
                   <th className="py-2.5 px-3">Cashier</th>
+                  <th className="py-2.5 px-3">Discount</th>
+                  <th className="py-2.5 px-3">Tips</th>
                   <th className="py-2.5 px-3 text-right">Total</th>
                   <th className="py-2.5 px-3 text-right">Paid</th>
                   <th className="py-2.5 px-3">Status</th>
@@ -382,6 +516,36 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
                     <td className="py-2.5 px-3 font-mono">{t.date}</td>
                     <td className="py-2.5 px-3">{t.customerName}</td>
                     <td className="py-2.5 px-3">{t.cashierName}</td>
+                    <td className="py-2.5 px-3">
+                      {t.discountTotal > 0 ? (
+                        <div>
+                          <span className="font-mono font-semibold text-[#E83B84]">
+                            -{formatUGX(t.discountTotal)}
+                          </span>
+                          {t.discountReason && (
+                            <div className="text-[11px] text-[#1D1717]/65">{t.discountReason}</div>
+                          )}
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      {t.tipAmount > 0 ? (
+                        <div>
+                          <span className="font-mono font-semibold text-emerald-700">
+                            {formatUGX(t.tipAmount)}
+                          </span>
+                          <div className="text-[11px] text-[#1D1717]/65">
+                            {t.tips && t.tips.length > 0
+                              ? t.tips.map((tp) => tp.employeeName).join(', ')
+                              : t.tipEmployeeName || 'Staff'}
+                          </div>
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 text-right font-mono">{formatUGX(t.totalAmount)}</td>
                     <td className="py-2.5 px-3 text-right font-mono">{formatUGX(t.amountPaid)}</td>
                     <td className="py-2.5 px-3 font-semibold">{t.status}</td>
@@ -400,9 +564,10 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
               <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
                 <th className="py-3 px-3">Employee</th>
                 <th className="py-3 px-3 text-right">Services</th>
-                <th className="py-3 px-3 text-right">Period Gross</th>
+                <th className="py-3 px-3 text-right">Period Net Sales</th>
                 <th className="py-3 px-3 text-right">Period Lunch</th>
                 <th className="py-3 px-3 text-right">Period Comm.</th>
+                <th className="py-3 px-3 text-right">Period Tips</th>
                 <th className="py-3 px-3 text-right">Total Paid</th>
                 <th className="py-3 px-3 text-right">Outstanding</th>
               </tr>
@@ -417,12 +582,181 @@ export const ReportsView: React.FC<{ user: SessionUser }> = ({ user }) => {
                   <td className="py-3 px-3 text-right font-mono font-bold text-[#E83B84]">
                     {formatUGX(e.periodCommission)}
                   </td>
+                  <td className="py-3 px-3 text-right font-mono font-semibold text-emerald-700">
+                    {formatUGX(e.periodTips ?? 0)}
+                  </td>
                   <td className="py-3 px-3 text-right font-mono text-emerald-700">{formatUGX(e.totalPaid)}</td>
                   <td className="py-3 px-3 text-right font-mono font-bold">{formatUGX(e.outstandingBalance)}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {report && activeTab === 'tips-discounts' && (
+        <div className="space-y-6">
+          {/* Summary KPI Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+            <div className="p-4 rounded-2xl bg-white border border-[#1D1717]/10">
+              <div className="text-[#1D1717]/60">Total Staff Tips (Period)</div>
+              <div className="text-lg font-bold font-mono text-emerald-700 mt-1">
+                {formatUGX(report.tipReport?.totalTips ?? 0)}
+              </div>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#1D1717]/10">
+              <div className="text-[#1D1717]/60">Tip Allocations Recorded</div>
+              <div className="text-lg font-bold font-mono mt-1">
+                {report.tipReport?.tipsCount ?? 0}
+              </div>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#1D1717]/10">
+              <div className="text-[#1D1717]/60">Total Discounts Applied</div>
+              <div className="text-lg font-bold font-mono text-[#E83B84] mt-1">
+                {formatUGX(report.discountReport?.totalDiscountAmount ?? 0)}
+              </div>
+            </div>
+            <div className="p-4 rounded-2xl bg-white border border-[#1D1717]/10">
+              <div className="text-[#1D1717]/60">Discounted Transactions</div>
+              <div className="text-lg font-bold font-mono mt-1">
+                {report.discountReport?.discountedTransactionsCount ?? 0}
+              </div>
+            </div>
+          </div>
+
+          {/* Individual Employee Tip Totals */}
+          <div className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-[#1D1717]">
+                Individual Employee Tip Report ({startDate} to {endDate})
+              </h3>
+              <p className="text-xs text-[#1D1717]/60">
+                Tips belong directly to each recipient employee and are strictly excluded from service revenue and 40% service commission calculations.
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
+                    <th className="py-2.5 px-3">Employee</th>
+                    <th className="py-2.5 px-3 text-right">Tips Received</th>
+                    <th className="py-2.5 px-3 text-right">Average Tip</th>
+                    <th className="py-2.5 px-3 text-right">Total Tips (UGX)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1D1717]/10">
+                  {(report.tipReport?.byEmployee || []).map((row) => (
+                    <tr key={row.employeeId}>
+                      <td className="py-2.5 px-3 font-semibold text-[#1D1717]">{row.employeeName}</td>
+                      <td className="py-2.5 px-3 text-right font-mono">{row.tipCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono">{formatUGX(row.averageTip)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700">
+                        {formatUGX(row.totalTips)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="pt-4 border-t border-[#1D1717]/10">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-[#1D1717]/60 mb-3">
+                Itemized Tip Records Linked to Transactions
+              </h4>
+              {(report.tipReport?.entries || []).length === 0 ? (
+                <p className="text-xs text-[#1D1717]/55 py-4">
+                  No tips recorded during this date range.
+                </p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
+                        <th className="py-2 px-3">Date</th>
+                        <th className="py-2 px-3">Transaction Ref</th>
+                        <th className="py-2 px-3">Customer</th>
+                        <th className="py-2 px-3">Recipient Employee</th>
+                        <th className="py-2 px-3">Recorded By</th>
+                        <th className="py-2 px-3 text-right">Tip Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#1D1717]/10">
+                      {(report.tipReport?.entries || []).map((entry) => (
+                        <tr key={entry.id}>
+                          <td className="py-2 px-3 font-mono">{entry.date}</td>
+                          <td className="py-2 px-3 font-mono font-semibold">{entry.transactionReference}</td>
+                          <td className="py-2 px-3">{entry.customerName}</td>
+                          <td className="py-2 px-3 font-semibold text-[#1D1717]">{entry.employeeName}</td>
+                          <td className="py-2 px-3 text-[#1D1717]/70">{entry.recordedByName}</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">
+                            {formatUGX(entry.amount)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Discount Audit & Authorisation Report */}
+          <div className="bg-white border border-[#1D1717]/10 rounded-2xl p-6 space-y-4">
+            <div>
+              <h3 className="text-base font-bold text-[#1D1717]">
+                Discount Audit &amp; Approval Log ({startDate} to {endDate})
+              </h3>
+              <p className="text-xs text-[#1D1717]/60">
+                Tracks every discount applied, reason, net payable impact, recording cashier, and authorising administrator.
+              </p>
+            </div>
+            {(report.discountReport?.entries || []).length === 0 ? (
+              <p className="text-xs text-[#1D1717]/55 py-4">
+                No discounts recorded during this date range.
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#1D1717]/10 text-[#1D1717]/60">
+                      <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Transaction Ref</th>
+                      <th className="py-2.5 px-3">Customer</th>
+                      <th className="py-2.5 px-3 text-right">Subtotal</th>
+                      <th className="py-2.5 px-3">Type</th>
+                      <th className="py-2.5 px-3 text-right">Discount</th>
+                      <th className="py-2.5 px-3 text-right">Net Bill</th>
+                      <th className="py-2.5 px-3">Reason</th>
+                      <th className="py-2.5 px-3">Applied By</th>
+                      <th className="py-2.5 px-3">Authorised By</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1D1717]/10">
+                    {(report.discountReport?.entries || []).map((d) => (
+                      <tr key={d.transactionId}>
+                        <td className="py-2.5 px-3 font-mono">{d.date}</td>
+                        <td className="py-2.5 px-3 font-mono font-semibold">{d.reference}</td>
+                        <td className="py-2.5 px-3">{d.customerName}</td>
+                        <td className="py-2.5 px-3 text-right font-mono">{formatUGX(d.subtotal)}</td>
+                        <td className="py-2.5 px-3">
+                          {d.discountType === 'percentage' ? `${d.discountValue}%` : 'Fixed UGX'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-[#E83B84]">
+                          -{formatUGX(d.discountTotal)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-semibold">
+                          {formatUGX(d.netBillTotal)}
+                        </td>
+                        <td className="py-2.5 px-3 max-w-[200px]">{d.discountReason}</td>
+                        <td className="py-2.5 px-3">{d.appliedByName}</td>
+                        <td className="py-2.5 px-3 font-semibold">{d.authorizedByName}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

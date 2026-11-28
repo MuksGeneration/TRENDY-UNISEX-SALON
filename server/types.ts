@@ -254,6 +254,15 @@ export interface TransactionPayment {
   recordedBy: string;
 }
 
+export interface TransactionTipAllocation {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  amount: number;
+  recordedById?: string;
+  recordedByName?: string;
+}
+
 export interface POSTransaction {
   id: string;
   reference: string;
@@ -268,9 +277,19 @@ export interface POSTransaction {
   items: TransactionItem[];
   subtotal: number;
   discountTotal: number;
+  discountType?: 'fixed' | 'percentage';
+  discountValue?: number;
+  discountReason?: string;
+  discountAppliedById?: string;
+  discountAppliedByName?: string;
+  discountAuthorizedById?: string;
+  discountAuthorizedByName?: string;
+  discountApprovalRequired?: boolean;
   taxAmount: number;
   tipAmount: number;
   tipEmployeeId?: string;
+  tipEmployeeName?: string;
+  tips?: TransactionTipAllocation[];
   totalAmount: number;
   amountPaid: number;
   balanceDue: number;
@@ -294,11 +313,15 @@ export interface RefundRecord {
 export interface TipRecord {
   id: string;
   transactionId: string;
+  transactionReference?: string;
   date: string;
   employeeId: string;
   employeeName: string;
   amount: number;
   distributionMode: 'direct_to_employee' | 'salon_pool';
+  recordedById?: string;
+  recordedByName?: string;
+  status?: 'Active' | 'Reversed';
   createdAt: string;
 }
 

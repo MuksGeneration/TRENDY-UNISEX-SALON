@@ -111,6 +111,47 @@ export function allocateLunchAcrossItems(
 }
 
 /**
+ * Returns post-discount net line totals for each item in a POS transaction.
+ * For historical imports or bills without a bill-level discount, preserves item.lineTotal.
+ * When a bill-level discount (discountTotal) is present, distributes the discount
+ * proportionally across items so employee commissions are never inflated above net billed revenue.
+ */
+export function allocateTransactionNetLineTotals(tx: POSTransaction): number[] {
+  if (!tx.items || tx.items.length === 0) return [];
+  if (tx.isHistorical || !tx.discountTotal || tx.discountTotal <= 0 || tx.subtotal <= 0) {
+    return tx.items.map((item) => Math.max(0, Number(item.lineTotal) || 0));
+  }
+  const clampedDiscount = Math.min(tx.subtotal, Math.max(0, Number(tx.discountTotal) || 0));
+  const netSubtotal = Math.max(0, tx.subtotal - clampedDiscount);
+  const rawTotals = tx.items.map((item) => Math.max(0, Number(item.lineTotal) || 0));
+  const rawSum = rawTotals.reduce((s, v) => s + v, 0);
+  if (rawSum <= 0) return rawTotals.map(() => 0);
+
+  let allocated = 0;
+  let largestIdx = 0;
+  const result = rawTotals.map((val, idx) => {
+    if (val > rawTotals[largestIdx]) largestIdx = idx;
+    const net = Math.round((val / rawSum) * netSubtotal);
+    allocated += net;
+    return net;
+  });
+
+  const diff = netSubtotal - allocated;
+  if (diff !== 0) {
+    result[largestIdx] = Math.max(0, result[largestIdx] + diff);
+  }
+  return result;
+}
+
+export function isTipActive(db: SalonDatabase, tip: { status?: 'Active' | 'Reversed'; transactionId: string }): boolean {
+  if (tip.status === 'Reversed') return false;
+  if (!tip.transactionId) return true;
+  const tx = db.posTransactions.find((t) => t.id === tip.transactionId);
+  if (tx && (tx.status === 'Reversed' || tx.status === 'Refunded')) return false;
+  return true;
+}
+
+/**
  * Rebuilds non-historical commission ledger entries and the single lunch deduction
  * record for a specific (employeeId, date) whenever a new POS transaction is saved
  * or reversed on that date.
@@ -153,12 +194,15 @@ export function recomputeEmployeeDailyCommission(
   const serviceLines: DailyServiceLine[] = [];
 
   for (const tx of activeTransactions) {
-    for (const item of tx.items) {
+    const netLineTotals = allocateTransactionNetLineTotals(tx);
+    for (let itemIdx = 0; itemIdx < tx.items.length; itemIdx++) {
+      const item = tx.items[itemIdx];
+      const netItemTotal = netLineTotals[itemIdx] ?? item.lineTotal;
       const isService = item.itemType === 'service';
       const isRetailCommissionable =
         item.itemType === 'product' && policy.productCommissionEnabled && policy.productCommissionRate > 0;
 
-      if ((isService || isRetailCommissionable) && item.employeeId === employeeId && item.lineTotal > 0) {
+      if ((isService || isRetailCommissionable) && item.employeeId === employeeId && netItemTotal > 0) {
         const serviceDef = isService ? db.services.find((s) => s.id === item.refId) : undefined;
         const rate = isService
           ? item.commissionRateApplied ??
@@ -170,7 +214,7 @@ export function recomputeEmployeeDailyCommission(
           transactionReference: tx.reference,
           serviceName: item.name,
           serviceCategory: item.categoryName,
-          grossEarnings: item.lineTotal,
+          grossEarnings: netItemTotal,
           commissionRate: rate,
           createdAt: tx.createdAt,
         });
@@ -475,7 +519,10 @@ export function getEmployeeDailyCommissionBreakdown(
   const lunches = db.lunchDeductions.filter((l) => l.employeeId === employeeId);
   const payments = db.commissionPayments.filter((p) => p.employeeId === employeeId);
   const tips = db.tips.filter(
-    (t) => t.employeeId === employeeId && t.distributionMode === 'direct_to_employee'
+    (t) =>
+      t.employeeId === employeeId &&
+      t.distributionMode === 'direct_to_employee' &&
+      isTipActive(db, t)
   );
 
   const dateSet = new Set<string>();
@@ -624,7 +671,10 @@ export function getEmployeeCommissionSummary(db: SalonDatabase, employeeId: stri
   const payments = db.commissionPayments.filter((p) => p.employeeId === employeeId);
   const adjustments = db.commissionAdjustments.filter((a) => a.employeeId === employeeId);
   const tips = db.tips.filter(
-    (t) => t.employeeId === employeeId && t.distributionMode === 'direct_to_employee'
+    (t) =>
+      t.employeeId === employeeId &&
+      t.distributionMode === 'direct_to_employee' &&
+      isTipActive(db, t)
   );
 
   const grossEarnings = daily.reduce((s, d) => s + d.grossEarnings, 0);

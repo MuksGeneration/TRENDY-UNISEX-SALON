@@ -1829,9 +1829,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, branding, on
                   <span className="font-mono tabular-nums">{formatUGX(selectedReceipt.subtotal)}</span>
                 </div>
                 {selectedReceipt.discountTotal > 0 && (
-                  <div className="flex justify-between text-[#E83B84]">
-                    <span>Discount</span>
-                    <span className="font-mono tabular-nums">-{formatUGX(selectedReceipt.discountTotal)}</span>
+                  <div className="space-y-0.5 text-[#E83B84]">
+                    <div className="flex justify-between">
+                      <span>
+                        Discount
+                        {selectedReceipt.discountType === 'percentage' && selectedReceipt.discountValue
+                          ? ` (${selectedReceipt.discountValue}%)`
+                          : ''}
+                      </span>
+                      <span className="font-mono tabular-nums">-{formatUGX(selectedReceipt.discountTotal)}</span>
+                    </div>
+                    {(selectedReceipt.discountReason || selectedReceipt.discountAuthorizedByName) && (
+                      <div className="text-[11px] text-[#1D1717]/65">
+                        {selectedReceipt.discountReason ? `Reason: ${selectedReceipt.discountReason}` : ''}
+                        {selectedReceipt.discountReason && selectedReceipt.discountAuthorizedByName ? ' · ' : ''}
+                        {selectedReceipt.discountAuthorizedByName ? `Auth: ${selectedReceipt.discountAuthorizedByName}` : ''}
+                      </div>
+                    )}
                   </div>
                 )}
                 {selectedReceipt.taxAmount > 0 && (
@@ -1841,9 +1855,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ user, branding, on
                   </div>
                 )}
                 {selectedReceipt.tipAmount > 0 && (
-                  <div className="flex justify-between text-[#1D1717]/70">
-                    <span>Tip</span>
-                    <span className="font-mono tabular-nums">{formatUGX(selectedReceipt.tipAmount)}</span>
+                  <div className="space-y-0.5 text-[#1D1717]/75">
+                    <div className="flex justify-between">
+                      <span>
+                        Tip (
+                        {selectedReceipt.tips && selectedReceipt.tips.length > 0
+                          ? selectedReceipt.tips.map((t) => `${t.employeeName}: ${formatUGX(t.amount)}`).join(', ')
+                          : selectedReceipt.tipEmployeeName || 'Staff'}
+                        )
+                      </span>
+                      <span className="font-mono tabular-nums">{formatUGX(selectedReceipt.tipAmount)}</span>
+                    </div>
                   </div>
                 )}
                 <div className="flex justify-between text-sm font-bold text-[#1D1717] pt-2 border-t border-[#1D1717]/10">

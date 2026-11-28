@@ -27,11 +27,13 @@ import {
 } from './auth.ts';
 import { validatePasswordPolicy } from './passwordPolicy.ts';
 import {
+  allocateTransactionNetLineTotals,
   computeCommissionAggregateForPeriod,
   computeEmployeeDayCommissionMetrics,
   getEmployeeCommissionSummary,
   getEmployeeDailyCommissionBreakdown,
   getPolicyForDate,
+  isTipActive,
   recomputeEmployeeDailyCommission,
   resolveServiceCommissionRate,
   syncEmployeeCommissionLedgerStatuses,
@@ -84,6 +86,7 @@ import type {
   StockItem,
   StockMovement,
   TransactionPayment,
+  TransactionTipAllocation,
   UserRole,
 } from './types.ts';
 
@@ -598,13 +601,16 @@ export function createApiRouter() {
         if (empId) {
           for (const tx of activeEmpTx) {
             if (tx.date !== iso) continue;
-            for (const item of tx.items) {
+            const netLineTotals = allocateTransactionNetLineTotals(tx);
+            for (let idx = 0; idx < tx.items.length; idx++) {
+              const item = tx.items[idx];
               if (item.employeeId !== empId) continue;
+              const netVal = netLineTotals[idx] ?? item.lineTotal;
               if (item.itemType === 'service') {
-                serviceSales += item.lineTotal;
+                serviceSales += netVal;
                 servicesCount += item.quantity || 1;
               } else {
-                retailSales += item.lineTotal;
+                retailSales += netVal;
               }
             }
           }
@@ -661,13 +667,16 @@ export function createApiRouter() {
       let serviceRevenue = 0;
       let productRevenue = 0;
       for (const tx of txs) {
-        for (const item of tx.items) {
-          if (item.itemType === 'service') serviceRevenue += item.lineTotal;
-          else productRevenue += item.lineTotal;
+        const netLineTotals = allocateTransactionNetLineTotals(tx);
+        for (let idx = 0; idx < tx.items.length; idx++) {
+          const item = tx.items[idx];
+          const netVal = netLineTotals[idx] ?? item.lineTotal;
+          if (item.itemType === 'service') serviceRevenue += netVal;
+          else productRevenue += netVal;
         }
       }
       return {
-        totalSales: txs.reduce((s, t) => s + t.totalAmount, 0),
+        totalSales: txs.reduce((s, t) => s + Math.max(0, t.totalAmount - (t.tipAmount || 0)), 0),
         totalCollected: txs.reduce((s, t) => s + t.amountPaid, 0),
         serviceRevenue,
         productRevenue,
@@ -829,13 +838,16 @@ export function createApiRouter() {
         let retailSales = 0;
         let servicesCount = 0;
         for (const tx of salesDateTx) {
-          for (const item of tx.items) {
+          const netLineTotals = allocateTransactionNetLineTotals(tx);
+          for (let idx = 0; idx < tx.items.length; idx++) {
+            const item = tx.items[idx];
             if (item.employeeId !== emp.id) continue;
+            const netVal = netLineTotals[idx] ?? item.lineTotal;
             if (item.itemType === 'service') {
-              serviceSales += item.lineTotal;
+              serviceSales += netVal;
               servicesCount += item.quantity || 1;
             } else {
-              retailSales += item.lineTotal;
+              retailSales += netVal;
             }
           }
         }
@@ -887,20 +899,23 @@ export function createApiRouter() {
         totalSales: 0,
       };
       for (const tx of dayTxs) {
-        for (const item of tx.items) {
+        const netLineTotals = allocateTransactionNetLineTotals(tx);
+        for (let idx = 0; idx < tx.items.length; idx++) {
+          const item = tx.items[idx];
           if (!item.employeeId) continue;
+          const netVal = netLineTotals[idx] ?? item.lineTotal;
           const prev = Number(row[item.employeeId] || 0);
-          row[item.employeeId] = prev + item.lineTotal;
-          row.totalSales = Number(row.totalSales) + item.lineTotal;
+          row[item.employeeId] = prev + netVal;
+          row.totalSales = Number(row.totalSales) + netVal;
           const meta = employeeMetaMap.get(item.employeeId);
           if (meta) {
-            meta.totalWeekSales += item.lineTotal;
+            meta.totalWeekSales += netVal;
           } else {
             employeeMetaMap.set(item.employeeId, {
               employeeId: item.employeeId,
               fullName: item.employeeName || item.employeeId,
               shortName: (item.employeeName || item.employeeId).split(/\s+/)[0],
-              totalWeekSales: item.lineTotal,
+              totalWeekSales: netVal,
             });
           }
         }
@@ -1052,17 +1067,20 @@ export function createApiRouter() {
     const customerSet = new Set<string>();
 
     for (const tx of dayTxs) {
-      for (const item of tx.items) {
+      const netLineTotals = allocateTransactionNetLineTotals(tx);
+      for (let idx = 0; idx < tx.items.length; idx++) {
+        const item = tx.items[idx];
         if (item.employeeId !== targetEmployeeId) continue;
+        const netVal = netLineTotals[idx] ?? item.lineTotal;
         if (!fallbackName && item.employeeName) fallbackName = item.employeeName;
         txMap.set(tx.id, tx);
         customerSet.add(tx.customerId || tx.customerName);
 
         if (item.itemType === 'service') {
-          serviceSales += item.lineTotal;
+          serviceSales += netVal;
           servicesCount += item.quantity || 1;
         } else {
-          retailSales += item.lineTotal;
+          retailSales += netVal;
           retailUnitsCount += item.quantity || 1;
         }
 
@@ -1071,7 +1089,7 @@ export function createApiRouter() {
             !usedLedgerIdx.has(idx) &&
             c.transactionId === tx.id &&
             c.serviceName === item.name &&
-            c.grossEarnings === item.lineTotal
+            c.grossEarnings === netVal
         );
         if (matchedIdx === -1) {
           matchedIdx = dayLedger.findIndex(
@@ -1098,7 +1116,7 @@ export function createApiRouter() {
           quantity: item.quantity,
           unitPrice: item.unitPrice,
           discount: item.discount,
-          lineTotal: item.lineTotal,
+          lineTotal: netVal,
           commissionRate: ledgerMatch?.commissionRate ?? item.commissionRateApplied ?? null,
           lunchAllocation: ledgerMatch?.lunchAllocation ?? 0,
           employeeCommission: ledgerMatch?.employeeCommission ?? 0,
@@ -1119,7 +1137,7 @@ export function createApiRouter() {
     const salonShare = dayMetrics.salonShare;
     const netCommissionable = dayMetrics.netCommissionable;
     const tipsEarned = db.tips
-      .filter((t) => t.employeeId === targetEmployeeId && t.date === targetDate)
+      .filter((t) => t.employeeId === targetEmployeeId && t.date === targetDate && isTipActive(db, t))
       .reduce((s, t) => s + t.amount, 0);
 
     const appointments = db.appointments
@@ -2383,6 +2401,7 @@ export function createApiRouter() {
       lunchDeductions: db.lunchDeductions.filter((l) => l.employeeId === targetId).reverse(),
       payments: db.commissionPayments.filter((p) => p.employeeId === targetId).reverse(),
       adjustments: db.commissionAdjustments.filter((a) => a.employeeId === targetId).reverse(),
+      tips: db.tips.filter((t) => t.employeeId === targetId && isTipActive(db, t)).reverse(),
     });
   });
 
@@ -2792,6 +2811,8 @@ export function createApiRouter() {
   );
 
   // ==================== POS & BILLING ====================
+  const DISCOUNT_MANAGER_SELF_APPROVAL_PERCENT = 10;
+
   router.get('/pos/transactions', requireAuth, (req: AuthenticatedRequest, res) => {
     const db = readDb();
     const user = req.sessionUser!;
@@ -2804,13 +2825,21 @@ export function createApiRouter() {
               .slice(-50)
               .reverse()
           : [],
+        tips: empId
+          ? db.tips.filter((t) => t.employeeId === empId && isTipActive(db, t)).reverse()
+          : [],
       });
       return;
     }
+    const authorizers = db.users
+      .filter((u) => u.active && u.role === 'owner')
+      .map((u) => ({ id: u.id, name: u.name, role: u.role }));
     res.json({
       transactions: [...db.posTransactions].reverse(),
       refunds: [...db.refunds].reverse(),
-      tips: [...db.tips].reverse(),
+      tips: db.tips.filter((t) => isTipActive(db, t)).reverse(),
+      authorizers,
+      discountApprovalThresholdPercent: DISCOUNT_MANAGER_SELF_APPROVAL_PERCENT,
     });
   });
 
@@ -2829,8 +2858,14 @@ export function createApiRouter() {
         walkInId,
         items,
         discountTotal,
+        discountType,
+        discountValue,
+        discountReason,
+        discountAuthorizerId,
+        discountAuthorizerPassword,
         tipAmount,
         tipEmployeeId,
+        tips,
         payments,
         notes,
         overrideNegativeStock,
@@ -2850,8 +2885,14 @@ export function createApiRouter() {
           discount?: number;
         }>;
         discountTotal?: number;
+        discountType?: 'fixed' | 'percentage';
+        discountValue?: number;
+        discountReason?: string;
+        discountAuthorizerId?: string;
+        discountAuthorizerPassword?: string;
         tipAmount?: number;
         tipEmployeeId?: string;
+        tips?: Array<{ employeeId?: string; amount?: number }>;
         payments: Array<{
           method: PaymentMethod;
           amount: number;
@@ -2884,8 +2925,16 @@ export function createApiRouter() {
       const stockDeductions: Array<{ item: StockItem; qty: number }> = [];
 
       for (const line of items) {
-        const qty = Math.max(1, Number(line.quantity) || 1);
-        const lineDiscount = Math.max(0, Number(line.discount) || 0);
+        const qty = Number(line.quantity);
+        if (!Number.isFinite(qty) || qty < 1) {
+          res.status(400).json({ error: 'Item quantity must be at least 1.' });
+          return;
+        }
+        const rawLineDiscount = line.discount !== undefined ? Number(line.discount) : 0;
+        if (!Number.isFinite(rawLineDiscount) || rawLineDiscount < 0) {
+          res.status(400).json({ error: 'Line item discount cannot be negative.' });
+          return;
+        }
 
         if (line.itemType === 'service') {
           const srv = db.services.find((s) => s.id === line.refId);
@@ -2903,8 +2952,16 @@ export function createApiRouter() {
             return;
           }
 
-          const unitPrice = typeof line.unitPrice === 'number' && line.unitPrice >= 0 ? line.unitPrice : srv.price;
-          const lineTotal = Math.max(0, unitPrice * qty - lineDiscount);
+          const unitPrice = typeof line.unitPrice === 'number' ? line.unitPrice : srv.price;
+          if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+            res.status(400).json({ error: `Unit price for "${srv.name}" cannot be negative.` });
+            return;
+          }
+          if (rawLineDiscount > unitPrice * qty) {
+            res.status(400).json({ error: `Line discount for "${srv.name}" cannot exceed item subtotal.` });
+            return;
+          }
+          const lineTotal = Math.max(0, unitPrice * qty - rawLineDiscount);
           subtotal += lineTotal;
           const rate = resolveServiceCommissionRate(
             srv.categoryName,
@@ -2922,7 +2979,7 @@ export function createApiRouter() {
             employeeName: emp.fullName,
             quantity: qty,
             unitPrice,
-            discount: lineDiscount,
+            discount: rawLineDiscount,
             lineTotal,
             commissionRateApplied: rate,
           });
@@ -2952,9 +3009,16 @@ export function createApiRouter() {
           }
           stockDeductions.push({ item: stock, qty });
 
-          const unitPrice =
-            typeof line.unitPrice === 'number' && line.unitPrice >= 0 ? line.unitPrice : stock.sellingPrice;
-          const lineTotal = Math.max(0, unitPrice * qty - lineDiscount);
+          const unitPrice = typeof line.unitPrice === 'number' ? line.unitPrice : stock.sellingPrice;
+          if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+            res.status(400).json({ error: `Unit price for "${stock.name}" cannot be negative.` });
+            return;
+          }
+          if (rawLineDiscount > unitPrice * qty) {
+            res.status(400).json({ error: `Line discount for "${stock.name}" cannot exceed item subtotal.` });
+            return;
+          }
+          const lineTotal = Math.max(0, unitPrice * qty - rawLineDiscount);
           subtotal += lineTotal;
 
           const emp = line.employeeId ? db.employees.find((e) => e.id === line.employeeId) : undefined;
@@ -2968,22 +3032,189 @@ export function createApiRouter() {
             employeeName: emp?.fullName,
             quantity: qty,
             unitPrice,
-            discount: lineDiscount,
+            discount: rawLineDiscount,
             lineTotal,
           });
         }
       }
 
-      const globalDiscount = Math.max(0, Number(discountTotal) || 0);
+      // ── Discount Validation, Calculation & Role-Based Authorization ──
+      const resolvedDiscountType: 'fixed' | 'percentage' =
+        discountType === 'percentage' ? 'percentage' : 'fixed';
+      const rawDiscountInput =
+        discountValue !== undefined
+          ? Number(discountValue)
+          : discountTotal !== undefined
+          ? Number(discountTotal)
+          : 0;
+
+      if (!Number.isFinite(rawDiscountInput) || rawDiscountInput < 0 || (discountTotal !== undefined && Number(discountTotal) < 0)) {
+        res.status(400).json({ error: 'Discount amount cannot be negative.' });
+        return;
+      }
+
+      let globalDiscount = 0;
+      let resolvedDiscountValue = 0;
+
+      if (resolvedDiscountType === 'percentage') {
+        if (rawDiscountInput > 100) {
+          res.status(400).json({ error: 'Percentage discount cannot exceed 100%.' });
+          return;
+        }
+        resolvedDiscountValue = rawDiscountInput;
+        globalDiscount = Math.round(subtotal * (rawDiscountInput / 100));
+      } else {
+        if (rawDiscountInput > subtotal) {
+          res.status(400).json({
+            error: `Discount (UGX ${rawDiscountInput.toLocaleString()}) cannot exceed bill subtotal (UGX ${subtotal.toLocaleString()}).`,
+          });
+          return;
+        }
+        globalDiscount = Math.round(rawDiscountInput);
+        resolvedDiscountValue = globalDiscount;
+      }
+
+      let resolvedDiscountReason: string | undefined;
+      let discountAppliedById: string | undefined;
+      let discountAppliedByName: string | undefined;
+      let discountAuthorizedById: string | undefined;
+      let discountAuthorizedByName: string | undefined;
+      let discountApprovalRequired = false;
+
+      if (globalDiscount > 0) {
+        if (!discountReason?.trim()) {
+          res.status(400).json({ error: 'A discount reason is required whenever a discount is applied.' });
+          return;
+        }
+        resolvedDiscountReason = discountReason.trim();
+        discountAppliedById = req.sessionUser!.userId;
+        discountAppliedByName = req.sessionUser!.name;
+
+        const effectivePercent = subtotal > 0 ? (globalDiscount / subtotal) * 100 : 0;
+
+        if (req.sessionUser!.role === 'owner') {
+          discountApprovalRequired = false;
+          discountAuthorizedById = req.sessionUser!.userId;
+          discountAuthorizedByName = req.sessionUser!.name;
+        } else if (req.sessionUser!.role === 'manager') {
+          if (effectivePercent <= DISCOUNT_MANAGER_SELF_APPROVAL_PERCENT + 0.0001) {
+            discountApprovalRequired = false;
+            discountAuthorizedById = req.sessionUser!.userId;
+            discountAuthorizedByName = `${req.sessionUser!.name} (Manager <=${DISCOUNT_MANAGER_SELF_APPROVAL_PERCENT}%)`;
+          } else {
+            discountApprovalRequired = true;
+            const ownerUser = discountAuthorizerId
+              ? db.users.find((u) => u.id === discountAuthorizerId && u.role === 'owner' && u.active)
+              : undefined;
+            if (!ownerUser || !discountAuthorizerPassword || !verifyPassword(discountAuthorizerPassword, ownerUser.passwordHash)) {
+              appendAuditLog(
+                db,
+                req.sessionUser!,
+                'SECURITY_ACCESS_DENIED',
+                'POSTransaction',
+                txRef,
+                `Blocked unauthorized high-value discount (${effectivePercent.toFixed(1)}% / UGX ${globalDiscount.toLocaleString()}) by ${req.sessionUser!.name} without valid Owner authorization.`
+              );
+              writeDb(db);
+              res.status(403).json({
+                error: `Discounts above ${DISCOUNT_MANAGER_SELF_APPROVAL_PERCENT}% require valid Owner administrator authorization.`,
+              });
+              return;
+            }
+            discountAuthorizedById = ownerUser.id;
+            discountAuthorizedByName = ownerUser.name;
+          }
+        } else {
+          res.status(403).json({ error: 'Your role is not permitted to apply or approve billing discounts.' });
+          return;
+        }
+      }
+
+      // ── Tip Validation & Multi-Employee Allocation ──
+      if (tipAmount !== undefined && (!Number.isFinite(Number(tipAmount)) || Number(tipAmount) < 0)) {
+        res.status(400).json({ error: 'Tip amount cannot be negative.' });
+        return;
+      }
+
+      const rawTipEntries: Array<{ employeeId?: string; amount: number }> = [];
+      if (Array.isArray(tips) && tips.length > 0) {
+        for (const entry of tips) {
+          const amt = Number(entry?.amount ?? 0);
+          if (!Number.isFinite(amt) || amt < 0) {
+            res.status(400).json({ error: 'Tip amounts cannot be negative.' });
+            return;
+          }
+          if (amt > 0) {
+            if (!entry.employeeId?.trim()) {
+              res.status(400).json({
+                error: 'Please select the specific employee who received each tip. Tips cannot be recorded without a recipient.',
+              });
+              return;
+            }
+            rawTipEntries.push({ employeeId: entry.employeeId.trim(), amount: Math.round(amt) });
+          }
+        }
+      } else if (Number(tipAmount || 0) > 0) {
+        const amt = Math.round(Number(tipAmount));
+        if (!tipEmployeeId?.trim()) {
+          res.status(400).json({
+            error: 'Please select the specific employee who received the tip. Tips cannot be recorded without a recipient.',
+          });
+          return;
+        }
+        rawTipEntries.push({ employeeId: tipEmployeeId.trim(), amount: amt });
+      }
+
+      const mergedTipsByEmployee = new Map<string, TransactionTipAllocation>();
+      for (const entry of rawTipEntries) {
+        const emp = db.employees.find((e) => e.id === entry.employeeId);
+        if (!emp) {
+          res.status(404).json({ error: `Tip recipient employee not found: ${entry.employeeId}` });
+          return;
+        }
+        if (!emp.active) {
+          res.status(400).json({ error: `Tip recipient "${emp.fullName}" is inactive and cannot receive new tips.` });
+          return;
+        }
+        const existing = mergedTipsByEmployee.get(emp.id);
+        if (existing) {
+          existing.amount += entry.amount;
+        } else {
+          mergedTipsByEmployee.set(emp.id, {
+            id: makeId('TIP'),
+            employeeId: emp.id,
+            employeeName: emp.fullName,
+            amount: entry.amount,
+            recordedById: req.sessionUser!.userId,
+            recordedByName: req.sessionUser!.name,
+          });
+        }
+      }
+
+      const normalizedTips = Array.from(mergedTipsByEmployee.values());
+      const tip = normalizedTips.reduce((s, t) => s + t.amount, 0);
+      const resolvedTipEmployeeId = normalizedTips.length > 0 ? normalizedTips[0].employeeId : undefined;
+      const resolvedTipEmployeeName =
+        normalizedTips.length === 1
+          ? normalizedTips[0].employeeName
+          : normalizedTips.length > 1
+          ? normalizedTips.map((t) => `${t.employeeName} (UGX ${t.amount.toLocaleString()})`).join(', ')
+          : undefined;
+
       const taxableBase = Math.max(0, subtotal - globalDiscount);
       const taxAmount = db.settings.taxEnabled
         ? Math.round(taxableBase * (db.settings.taxRate / 100))
         : 0;
-      const tip = Math.max(0, Number(tipAmount) || 0);
       const totalAmount = taxableBase + taxAmount + tip;
 
       // Validate gift card payments before mutating
       const validPayments = (payments || []).filter((p) => Number(p.amount) > 0);
+      for (const p of payments || []) {
+        if (Number(p.amount) < 0) {
+          res.status(400).json({ error: 'Payment amounts cannot be negative.' });
+          return;
+        }
+      }
       const giftCardValidations: Array<{ card: GiftCard; amount: number }> = [];
       for (const p of validPayments) {
         if (p.method === 'Gift Card') {
@@ -3048,9 +3279,19 @@ export function createApiRouter() {
         items: resolvedItems,
         subtotal,
         discountTotal: globalDiscount,
+        discountType: globalDiscount > 0 ? resolvedDiscountType : undefined,
+        discountValue: globalDiscount > 0 ? resolvedDiscountValue : undefined,
+        discountReason: resolvedDiscountReason,
+        discountAppliedById,
+        discountAppliedByName,
+        discountAuthorizedById,
+        discountAuthorizedByName,
+        discountApprovalRequired: globalDiscount > 0 ? discountApprovalRequired : undefined,
         taxAmount,
         tipAmount: tip,
-        tipEmployeeId,
+        tipEmployeeId: resolvedTipEmployeeId,
+        tipEmployeeName: resolvedTipEmployeeName,
+        tips: normalizedTips.length > 0 ? normalizedTips : undefined,
         totalAmount,
         amountPaid,
         balanceDue,
@@ -3124,24 +3365,25 @@ export function createApiRouter() {
         }
       }
 
-      // 3. Tips ledger (never mixed into service commission!)
-      if (tip > 0 && tipEmployeeId) {
-        const tipEmp = db.employees.find((e) => e.id === tipEmployeeId);
-        if (tipEmp) {
-          db.tips.push({
-            id: makeId('TIP'),
-            transactionId: tx.id,
-            date: txDate,
-            employeeId: tipEmp.id,
-            employeeName: tipEmp.fullName,
-            amount: tip,
-            distributionMode: policy.tipPolicy,
-            createdAt: now,
-          });
-        }
+      // 3. Tips ledger (multi-employee supported; NEVER mixed into service revenue or commission!)
+      for (const tipAlloc of normalizedTips) {
+        db.tips.push({
+          id: tipAlloc.id,
+          transactionId: tx.id,
+          transactionReference: tx.reference,
+          date: txDate,
+          employeeId: tipAlloc.employeeId,
+          employeeName: tipAlloc.employeeName,
+          amount: tipAlloc.amount,
+          distributionMode: policy.tipPolicy,
+          recordedById: req.sessionUser!.userId,
+          recordedByName: req.sessionUser!.name,
+          status: 'Active',
+          createdAt: now,
+        });
       }
 
-      // 4. Customer visit & loyalty update
+      // 4. Customer visit & loyalty update (loyalty earned on net paid amount)
       if (customer) {
         customer.totalVisits += 1;
         customer.totalSpent += amountPaid;
@@ -3178,18 +3420,49 @@ export function createApiRouter() {
         recomputeEmployeeDailyCommission(db, empId, txDate);
       }
 
+      const discountAuditNote =
+        globalDiscount > 0
+          ? ` | Discount: UGX ${globalDiscount.toLocaleString()} (${
+              resolvedDiscountType === 'percentage' ? `${resolvedDiscountValue}%` : 'Fixed'
+            }, Reason: "${resolvedDiscountReason}", Applied by: ${discountAppliedByName}, Authorised by: ${discountAuthorizedByName})`
+          : '';
+      const tipsAuditNote =
+        normalizedTips.length > 0
+          ? ` | Tips: ${normalizedTips.map((t) => `${t.employeeName} UGX ${t.amount.toLocaleString()}`).join(', ')}`
+          : '';
+
       appendAuditLog(
         db,
         req.sessionUser!,
         'POS_TRANSACTION_CREATED',
         'POSTransaction',
         tx.id,
-        `Recorded ${tx.reference} for ${resolvedCustomerName}: Total UGX ${totalAmount.toLocaleString()}, Paid UGX ${amountPaid.toLocaleString()}, Status ${tx.status}.`
+        `Recorded ${tx.reference} for ${resolvedCustomerName}: Total UGX ${totalAmount.toLocaleString()}, Paid UGX ${amountPaid.toLocaleString()}, Status ${tx.status}${discountAuditNote}${tipsAuditNote}.`
       );
       writeDb(db);
       res.status(201).json({ transaction: tx });
     }
   );
+
+  // Explicit immutability guard against unauthorized modification or deletion of POS transactions
+  const handleImmutableTxAttempt = (req: AuthenticatedRequest, res: express.Response) => {
+    const db = readDb();
+    appendAuditLog(
+      db,
+      req.sessionUser!,
+      'SECURITY_ACCESS_DENIED',
+      'POSTransaction',
+      req.params.id,
+      `Blocked unauthorized ${req.method} attempt to alter POS transaction ${req.params.id}.`
+    );
+    writeDb(db);
+    res.status(403).json({
+      error: 'Completed and recorded POS transactions cannot be edited or deleted. Use an authorized reversal with an audit reason if needed.',
+    });
+  };
+  router.put('/pos/transactions/:id', requireAuth, handleImmutableTxAttempt);
+  router.patch('/pos/transactions/:id', requireAuth, handleImmutableTxAttempt);
+  router.delete('/pos/transactions/:id', requireAuth, handleImmutableTxAttempt);
 
   router.post(
     '/pos/transactions/:id/payment',
@@ -3204,6 +3477,10 @@ export function createApiRouter() {
       }
       if (tx.status === 'Reversed' || tx.status === 'Refunded') {
         res.status(400).json({ error: 'Cannot pay on a reversed/refunded transaction.' });
+        return;
+      }
+      if (tx.status === 'Completed' || tx.balanceDue <= 0) {
+        res.status(403).json({ error: 'Completed transactions are locked and cannot be modified.' });
         return;
       }
       const { method, amount, reference } = req.body as {
@@ -3280,6 +3557,13 @@ export function createApiRouter() {
 
       const now = new Date().toISOString();
       tx.status = 'Reversed';
+
+      // Void linked tips while preserving audit record
+      for (const tipRec of db.tips) {
+        if (tipRec.transactionId === tx.id) {
+          tipRec.status = 'Reversed';
+        }
+      }
 
       db.refunds.unshift({
         id: makeId('REF'),
@@ -4197,16 +4481,19 @@ export function createApiRouter() {
       const byCashier: Record<string, { count: number; total: number }> = {};
 
       for (const tx of txs) {
-        for (const item of tx.items) {
-          if (item.itemType === 'service') serviceRevenue += item.lineTotal;
-          else retailRevenue += item.lineTotal;
+        const netLineTotals = allocateTransactionNetLineTotals(tx);
+        for (let idx = 0; idx < tx.items.length; idx++) {
+          const item = tx.items[idx];
+          const netVal = netLineTotals[idx] ?? item.lineTotal;
+          if (item.itemType === 'service') serviceRevenue += netVal;
+          else retailRevenue += netVal;
         }
         for (const p of tx.payments) {
           byPaymentMethod[p.method] = (byPaymentMethod[p.method] || 0) + p.amount;
         }
         if (!byCashier[tx.cashierName]) byCashier[tx.cashierName] = { count: 0, total: 0 };
         byCashier[tx.cashierName].count += 1;
-        byCashier[tx.cashierName].total += tx.totalAmount;
+        byCashier[tx.cashierName].total += Math.max(0, tx.totalAmount - (tx.tipAmount || 0));
       }
 
       const ledger = db.commissionLedger.filter(
@@ -4227,6 +4514,7 @@ export function createApiRouter() {
 
       const totalBilledSales = txs.reduce((s, t) => s + t.totalAmount, 0);
       const totalCollectedPayments = txs.reduce((s, t) => s + t.amountPaid, 0);
+      const totalDiscountsGiven = txs.reduce((s, t) => s + (t.discountTotal || 0), 0);
       const totalEmployeeCommissions = periodCommissionAgg.baseCommissionEarned;
       const totalLunchDeducted = periodCommissionAgg.lunchDeducted;
       const totalSalonShare = periodCommissionAgg.salonShare;
@@ -4243,8 +4531,89 @@ export function createApiRouter() {
         );
       }, 0);
 
-      // Actual profit clearly distinguishes salon share vs expenses and retail COGS
+      // Actual profit excludes pass-through staff tips and separates salon share vs expenses and retail COGS
+      const netRevenueExcludingTips = serviceRevenue + retailRevenue;
       const netProfit = totalSalonShare + (retailRevenue - retailCostOfGoods) - totalExpenses;
+
+      // Active tips in period (strictly separated from serviceRevenue & commissions)
+      const periodTips = db.tips
+        .filter(
+          (t) =>
+            t.date >= startDate &&
+            t.date <= endDate &&
+            isTipActive(db, t) &&
+            (!employeeFilter || t.employeeId === employeeFilter)
+        )
+        .map((t) => {
+          const linkedTx = db.posTransactions.find((tx) => tx.id === t.transactionId);
+          return {
+            id: t.id,
+            transactionId: t.transactionId,
+            transactionReference: t.transactionReference || linkedTx?.reference || t.transactionId,
+            date: t.date,
+            employeeId: t.employeeId,
+            employeeName: t.employeeName,
+            amount: t.amount,
+            customerName: linkedTx?.customerName || 'Walk-in Guest',
+            recordedByName: t.recordedByName || linkedTx?.cashierName || 'Staff',
+            distributionMode: t.distributionMode,
+            createdAt: t.createdAt,
+          };
+        })
+        .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+
+      const tipByEmployeeMap = new Map<
+        string,
+        { employeeId: string; employeeName: string; tipCount: number; totalTips: number }
+      >();
+      for (const emp of db.employees) {
+        if (employeeFilter && emp.id !== employeeFilter) continue;
+        tipByEmployeeMap.set(emp.id, {
+          employeeId: emp.id,
+          employeeName: emp.fullName,
+          tipCount: 0,
+          totalTips: 0,
+        });
+      }
+      for (const tipEntry of periodTips) {
+        const existing = tipByEmployeeMap.get(tipEntry.employeeId) || {
+          employeeId: tipEntry.employeeId,
+          employeeName: tipEntry.employeeName,
+          tipCount: 0,
+          totalTips: 0,
+        };
+        existing.tipCount += 1;
+        existing.totalTips += tipEntry.amount;
+        tipByEmployeeMap.set(tipEntry.employeeId, existing);
+      }
+      const tipSummaryByEmployee = Array.from(tipByEmployeeMap.values())
+        .map((row) => ({
+          ...row,
+          averageTip: row.tipCount > 0 ? Math.round(row.totalTips / row.tipCount) : 0,
+        }))
+        .sort((a, b) => b.totalTips - a.totalTips || a.employeeName.localeCompare(b.employeeName));
+      const totalTipsCollected = periodTips.reduce((s, t) => s + t.amount, 0);
+
+      // Discount audit entries in period
+      const discountEntries = txs
+        .filter((t) => (t.discountTotal || 0) > 0)
+        .map((t) => ({
+          transactionId: t.id,
+          reference: t.reference,
+          date: t.date,
+          customerName: t.customerName,
+          subtotal: t.subtotal,
+          discountType: t.discountType || 'fixed',
+          discountValue: t.discountValue ?? t.discountTotal,
+          discountTotal: t.discountTotal,
+          discountReason: t.discountReason || 'Not specified',
+          appliedByName: t.discountAppliedByName || t.cashierName,
+          authorizedByName: t.discountAuthorizedByName || t.cashierName,
+          approvalRequired: Boolean(t.discountApprovalRequired),
+          netBillTotal: Math.max(0, t.subtotal - t.discountTotal),
+          status: t.status,
+        }))
+        .sort((a, b) => b.date.localeCompare(a.date) || b.reference.localeCompare(a.reference));
 
       const appointmentsInPeriod = db.appointments.filter(
         (a) => a.date >= startDate && a.date <= endDate
@@ -4288,15 +4657,16 @@ export function createApiRouter() {
         let mServiceRev = 0;
         let mRetailRev = 0;
         for (const tx of monthTxs) {
-          for (const item of tx.items) {
+          const netLineTotals = allocateTransactionNetLineTotals(tx);
+          for (let idx = 0; idx < tx.items.length; idx++) {
+            const item = tx.items[idx];
             if (employeeFilter && item.employeeId !== employeeFilter) continue;
-            if (item.itemType === 'service') mServiceRev += item.lineTotal;
-            else mRetailRev += item.lineTotal;
+            const netVal = netLineTotals[idx] ?? item.lineTotal;
+            if (item.itemType === 'service') mServiceRev += netVal;
+            else mRetailRev += netVal;
           }
         }
-        const mRevenue = employeeFilter
-          ? mServiceRev + mRetailRev
-          : monthTxs.reduce((s, t) => s + t.totalAmount, 0);
+        const mRevenue = mServiceRev + mRetailRev;
 
         const mExpenses = db.expenses
           .filter((e) => e.date.slice(0, 7) === monthKey && e.status !== 'Rejected')
@@ -4322,13 +4692,17 @@ export function createApiRouter() {
           outstandingCustomerBalances: txs.reduce((s, t) => s + t.balanceDue, 0),
           serviceRevenue,
           retailRevenue,
+          totalDiscountsGiven,
+          totalTipsCollected,
           byPaymentMethod,
           byCashier,
         },
         financialPnL: {
           serviceRevenue,
           retailRevenue,
-          totalRevenue: totalBilledSales,
+          totalRevenue: netRevenueExcludingTips,
+          totalDiscountsGiven,
+          totalTipsCollected,
           totalLunchDeducted,
           totalEmployeeCommissions,
           salonShareFromServices: totalSalonShare,
@@ -4341,6 +4715,7 @@ export function createApiRouter() {
         },
         employeeReport: db.employees.map((emp) => {
           const empPeriod = periodCommissionAgg.byEmployee.get(emp.id);
+          const empPeriodTips = tipByEmployeeMap.get(emp.id)?.totalTips ?? 0;
           return {
             employeeId: emp.id,
             fullName: emp.fullName,
@@ -4348,9 +4723,21 @@ export function createApiRouter() {
             periodGross: empPeriod?.grossEarnings ?? 0,
             periodLunch: empPeriod?.lunchDeducted ?? 0,
             periodCommission: empPeriod?.baseCommissionEarned ?? 0,
+            periodTips: empPeriodTips,
             ...getEmployeeCommissionSummary(db, emp.id),
           };
         }),
+        tipReport: {
+          totalTips: totalTipsCollected,
+          tipsCount: periodTips.length,
+          byEmployee: tipSummaryByEmployee,
+          entries: periodTips,
+        },
+        discountReport: {
+          totalDiscountAmount: totalDiscountsGiven,
+          discountedTransactionsCount: discountEntries.length,
+          entries: discountEntries,
+        },
         appointmentReport: {
           total: appointmentsInPeriod.length,
           completed: appointmentsInPeriod.filter((a) => a.status === 'Completed').length,

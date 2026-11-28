@@ -205,7 +205,19 @@ export async function exportReportToPdf(
 
 export async function downloadReceiptPdf(tx: POSTransactionRecord, branding?: SalonBranding) {
   const { jsPDF } = await import('jspdf');
-  const doc = new jsPDF({ format: [80, 198], unit: 'mm' });
+  const tipLines =
+    tx.tips && tx.tips.length > 0
+      ? tx.tips
+      : tx.tipAmount > 0
+      ? [{ id: 'TIP', employeeId: tx.tipEmployeeId || '', employeeName: tx.tipEmployeeName || 'Staff', amount: tx.tipAmount }]
+      : [];
+  const extraHeight =
+    (tx.items.length * 8) +
+    (tipLines.length * 5) +
+    (tx.discountTotal > 0 ? 14 : 0) +
+    (tx.payments.length * 5);
+  const pageHeight = Math.max(198, 120 + extraHeight);
+  const doc = new jsPDF({ format: [80, pageHeight], unit: 'mm' });
   const businessName = (branding?.businessName || 'Trendy Unisex Salon').toUpperCase();
   const tagline = branding?.tagline || 'Where Beauty Meets Style';
   const phone = branding?.phone || '0740301726';
@@ -256,17 +268,35 @@ export async function downloadReceiptPdf(tx: POSTransactionRecord, branding?: Sa
   doc.text(formatUGX(tx.subtotal), 75, y, { align: 'right' });
   y += 4.5;
   if (tx.discountTotal > 0) {
-    doc.text('Discount:', 5, y);
+    const discLabel =
+      tx.discountType === 'percentage' && tx.discountValue
+        ? `Discount (${tx.discountValue}%):`
+        : 'Discount:';
+    doc.text(discLabel, 5, y);
     doc.text(`-${formatUGX(tx.discountTotal)}`, 75, y, { align: 'right' });
-    y += 4.5;
+    y += 4;
+    if (tx.discountReason || tx.discountAuthorizedByName) {
+      doc.setFontSize(6.5);
+      doc.setTextColor(100, 90, 90);
+      const reasonLine = tx.discountReason ? `Reason: ${tx.discountReason}` : '';
+      const authLine = tx.discountAuthorizedByName ? `Auth: ${tx.discountAuthorizedByName}` : '';
+      const meta = [reasonLine, authLine].filter(Boolean).join(' · ').slice(0, 48);
+      doc.text(meta, 5, y);
+      doc.setFontSize(8);
+      doc.setTextColor(29, 23, 23);
+      y += 3.8;
+    }
   }
-  if (tx.tipAmount > 0) {
-    doc.text('Tip:', 5, y);
-    doc.text(formatUGX(tx.tipAmount), 75, y, { align: 'right' });
-    y += 4.5;
+  if (tipLines.length > 0) {
+    for (const tipEntry of tipLines) {
+      const label = `Tip (${tipEntry.employeeName}):`.slice(0, 30);
+      doc.text(label, 5, y);
+      doc.text(formatUGX(tipEntry.amount), 75, y, { align: 'right' });
+      y += 4.2;
+    }
   }
   doc.setFontSize(9.5);
-  doc.text('TOTAL:', 5, y);
+  doc.text('TOTAL PAYABLE:', 5, y);
   doc.text(formatUGX(tx.totalAmount), 75, y, { align: 'right' });
   y += 5;
   doc.setFontSize(8);
